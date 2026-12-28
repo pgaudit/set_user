@@ -107,7 +107,7 @@ static void PU_hook(PlannedStmt *pstmt, const char *queryString,
 					ParamListInfo params, QueryEnvironment *queryEnv,
 					DestReceiver *dest, QueryCompletion *qc);
 
-extern Datum set_user(PG_FUNCTION_ARGS);
+extern PGDLLEXPORT Datum set_user(PG_FUNCTION_ARGS);
 void _PG_init(void);
 void _PG_fini(void);
 
