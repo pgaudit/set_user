@@ -150,8 +150,11 @@ jobs:
             if (-not $regress) { throw "pg_regress.exe not found in EDB binaries" }
             & $regress --bindir="$bin" --inputdir="$env:GITHUB_WORKSPACE\set_user" --outputdir="$env:RUNNER_TEMP\regress" --dbname=regression set_user
             if ($LASTEXITCODE -ne 0) {
-              $diffs = "$env:RUNNER_TEMP\regress\regression.diffs"
-              if (Test-Path $diffs) { Get-Content $diffs }
+              Get-ChildItem "$env:RUNNER_TEMP\regress" -Recurse -File -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                  Write-Host "----- $($_.FullName) -----"
+                  Get-Content $_.FullName -ErrorAction SilentlyContinue
+                }
               throw "regression test failed"
             }
           } finally {
