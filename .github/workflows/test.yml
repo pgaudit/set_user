@@ -148,6 +148,7 @@ jobs:
             $regress = @("$bin\pg_regress.exe", "$env:PGROOT\lib\pgxs\src\test\regress\pg_regress.exe") |
               Where-Object { Test-Path $_ } | Select-Object -First 1
             if (-not $regress) { throw "pg_regress.exe not found in EDB binaries" }
+            $env:PATH = "$bin;$env:PATH"
             Write-Host "pg_regress: $regress"
             & $regress --bindir="$bin" --inputdir="$env:GITHUB_WORKSPACE\set_user" --outputdir="$env:RUNNER_TEMP\regress" --dbname=regression set_user 2>&1 | ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) {
