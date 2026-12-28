@@ -136,7 +136,7 @@ jobs:
           $data = "$env:RUNNER_TEMP\data"
           & "$bin\initdb.exe" -D $data -U postgres -A trust --encoding=UTF8 --no-locale
           if ($LASTEXITCODE -ne 0) { throw "initdb failed" }
-          & "$bin\pg_ctl.exe" -D $data -l "$env:RUNNER_TEMP\server.log" -o "-p 54329 -c listen_addresses=127.0.0.1 -c shared_preload_libraries=set_user" -w start
+          & "$bin\pg_ctl.exe" -D $data -l "$env:RUNNER_TEMP\server.log" -o "-p 54329 -c listen_addresses=* -c shared_preload_libraries=set_user" -w start
           if ($LASTEXITCODE -ne 0) {
             Get-Content "$env:RUNNER_TEMP\server.log" -Tail 100
             throw "postgres failed to start"
