@@ -58,27 +58,43 @@ jobs:
           # EDB publishes the binaries ZIP only under an exact-version URL
           # (no "latest" alias), so resolve the latest minor release for
           # this major version from postgresql.org at run time instead of
-          # pinning it here. If EDB has not published that minor yet, fall
-          # back to earlier minors.
+          # pinning it here. versions.rss is cross-checked because
+          # versions.json once reported 15.20 with latestMinor "2"
+          # (trailing zero dropped).
           $versions = Invoke-RestMethod -Uri "https://www.postgresql.org/versions.json" -UseBasicParsing
           $entry = $versions | Where-Object { $_.major -eq "${{matrix.pgver}}" } | Select-Object -First 1
           if (-not $entry) { throw "No PostgreSQL ${{matrix.pgver}} entry in versions.json" }
           $latestMinor = [int]$entry.latestMinor
+          $rss = (Invoke-WebRequest -Uri "https://www.postgresql.org/versions.rss" -UseBasicParsing).Content
+          if ($rss -match "<title>${{matrix.pgver}}\.(\d+)\s*</title>" -and [int]$Matches[1] -ne $latestMinor) {
+            Write-Warning "versions.json says ${{matrix.pgver}}.$latestMinor but versions.rss says ${{matrix.pgver}}.$($Matches[1]); using versions.rss"
+            $latestMinor = [int]$Matches[1]
+          }
           Write-Host "Latest PostgreSQL ${{matrix.pgver}} minor release: ${{matrix.pgver}}.$latestMinor"
+          # Probe with the small .sha256 sidecar EDB publishes next to each
+          # ZIP: it doubles as an existence check and the expected hash.
+          # If EDB has not published the latest minor yet, fall back to
+          # earlier minors.
           $zip = "$env:RUNNER_TEMP\pgsql.zip"
           $ok = $false
           foreach ($minor in $latestMinor..[Math]::Max(0, $latestMinor - 2)) {
             foreach ($rev in 8..1) {
               $url = "https://get.enterprisedb.com/postgresql/postgresql-${{matrix.pgver}}.$minor-$rev-windows-x64-binaries.zip"
               try {
-                Write-Host "Trying $url"
-                Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-                $ok = $true
-                Write-Host "Downloaded $url"
-                break
+                $expected = ((Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content -split '\s+')[0]
               } catch {
-                Write-Host "Not available: $url"
+                continue
               }
+              Write-Host "Downloading $url"
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+              $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+              if ($actual -ne $expected.ToLower()) { throw "SHA-256 mismatch for $url (expected $expected, got $actual)" }
+              Write-Host "SHA-256 verified: $actual"
+              if ($minor -lt $latestMinor) {
+                Write-Warning "EDB has not published PostgreSQL ${{matrix.pgver}}.$latestMinor yet; using ${{matrix.pgver}}.$minor-$rev instead"
+              }
+              $ok = $true
+              break
             }
             if ($ok) { break }
           }
