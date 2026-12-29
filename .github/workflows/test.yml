@@ -43,17 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - pgver: 15
-            pgminor: "15.19"
-          - pgver: 16
-            pgminor: "16.15"
-          - pgver: 17
-            pgminor: "17.12"
-          - pgver: 18
-            pgminor: "18.6"
-          - pgver: 19
-            pgminor: "19.0"
+        pgver: [15, 16, 17, 18, 19]
 
     steps:
       - name: Checkout Code
@@ -61,25 +51,38 @@ jobs:
         with:
           path: set_user
 
-      - name: Download PostgreSQL ${{matrix.pgminor}} Windows x64 binaries (EDB)
+      - name: Download PostgreSQL ${{matrix.pgver}} Windows x64 binaries (EDB)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # EDB publishes the binaries ZIP only under an exact-version URL
+          # (no "latest" alias), so resolve the latest minor release for
+          # this major version from postgresql.org at run time instead of
+          # pinning it here. If EDB has not published that minor yet, fall
+          # back to earlier minors.
+          $versions = Invoke-RestMethod -Uri "https://www.postgresql.org/versions.json" -UseBasicParsing
+          $entry = $versions | Where-Object { $_.major -eq "${{matrix.pgver}}" } | Select-Object -First 1
+          if (-not $entry) { throw "No PostgreSQL ${{matrix.pgver}} entry in versions.json" }
+          $latestMinor = [int]$entry.latestMinor
+          Write-Host "Latest PostgreSQL ${{matrix.pgver}} minor release: ${{matrix.pgver}}.$latestMinor"
           $zip = "$env:RUNNER_TEMP\pgsql.zip"
           $ok = $false
-          foreach ($rev in 1..6) {
-            $url = "https://get.enterprisedb.com/postgresql/postgresql-${{matrix.pgminor}}-$rev-windows-x64-binaries.zip"
-            try {
-              Write-Host "Trying $url"
-              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-              $ok = $true
-              Write-Host "Downloaded $url"
-              break
-            } catch {
-              Write-Host "Not available: $url"
+          foreach ($minor in $latestMinor..[Math]::Max(0, $latestMinor - 2)) {
+            foreach ($rev in 8..1) {
+              $url = "https://get.enterprisedb.com/postgresql/postgresql-${{matrix.pgver}}.$minor-$rev-windows-x64-binaries.zip"
+              try {
+                Write-Host "Trying $url"
+                Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+                $ok = $true
+                Write-Host "Downloaded $url"
+                break
+              } catch {
+                Write-Host "Not available: $url"
+              }
             }
+            if ($ok) { break }
           }
-          if (-not $ok) { throw "No EDB Windows x64 binaries archive found for PostgreSQL ${{matrix.pgminor}}" }
+          if (-not $ok) { throw "No EDB Windows x64 binaries archive found for PostgreSQL ${{matrix.pgver}}" }
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\pg" -Force
           $pgroot = "$env:RUNNER_TEMP\pg\pgsql"
           if (-not (Test-Path "$pgroot\bin\pg_config.exe")) { throw "pg_config.exe not found under $pgroot" }
