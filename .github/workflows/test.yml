@@ -36,3 +36,148 @@ jobs:
         if: ${{ failure() }}
         run: |
           cat ${GITHUB_WORKSPACE?}/set_user/regression.diffs
+
+  test-windows:
+    runs-on: windows-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        pgver: [15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+        with:
+          path: set_user
+
+      - name: Download PostgreSQL ${{matrix.pgver}} Windows x64 binaries (EDB)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # EDB publishes the binaries ZIP only under an exact-version URL
+          # (no "latest" alias), so resolve the latest minor release for
+          # this major version from postgresql.org at run time instead of
+          # pinning it here. versions.rss is cross-checked because
+          # versions.json once reported 15.20 with latestMinor "2"
+          # (trailing zero dropped).
+          $versions = Invoke-RestMethod -Uri "https://www.postgresql.org/versions.json" -UseBasicParsing
+          $entry = $versions | Where-Object { $_.major -eq "${{matrix.pgver}}" } | Select-Object -First 1
+          if (-not $entry) { throw "No PostgreSQL ${{matrix.pgver}} entry in versions.json" }
+          $latestMinor = [int]$entry.latestMinor
+          $rss = (Invoke-WebRequest -Uri "https://www.postgresql.org/versions.rss" -UseBasicParsing).Content
+          if ($rss -match "<title>${{matrix.pgver}}\.(\d+)\s*</title>" -and [int]$Matches[1] -ne $latestMinor) {
+            Write-Warning "versions.json says ${{matrix.pgver}}.$latestMinor but versions.rss says ${{matrix.pgver}}.$($Matches[1]); using versions.rss"
+            $latestMinor = [int]$Matches[1]
+          }
+          Write-Host "Latest PostgreSQL ${{matrix.pgver}} minor release: ${{matrix.pgver}}.$latestMinor"
+          # Probe with the small .sha256 sidecar EDB publishes next to each
+          # ZIP: it doubles as an existence check and the expected hash.
+          # If EDB has not published the latest minor yet, fall back to
+          # earlier minors.
+          $zip = "$env:RUNNER_TEMP\pgsql.zip"
+          $ok = $false
+          foreach ($minor in $latestMinor..[Math]::Max(0, $latestMinor - 2)) {
+            foreach ($rev in 8..1) {
+              $url = "https://get.enterprisedb.com/postgresql/postgresql-${{matrix.pgver}}.$minor-$rev-windows-x64-binaries.zip"
+              try {
+                $expected = ((Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content -split '\s+')[0]
+              } catch {
+                continue
+              }
+              Write-Host "Downloading $url"
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+              $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+              if ($actual -ne $expected.ToLower()) { throw "SHA-256 mismatch for $url (expected $expected, got $actual)" }
+              Write-Host "SHA-256 verified: $actual"
+              if ($minor -lt $latestMinor) {
+                Write-Warning "EDB has not published PostgreSQL ${{matrix.pgver}}.$latestMinor yet; using ${{matrix.pgver}}.$minor-$rev instead"
+              }
+              $ok = $true
+              break
+            }
+            if ($ok) { break }
+          }
+          if (-not $ok) { throw "No EDB Windows x64 binaries archive found for PostgreSQL ${{matrix.pgver}}" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\pg" -Force
+          $pgroot = "$env:RUNNER_TEMP\pg\pgsql"
+          if (-not (Test-Path "$pgroot\bin\pg_config.exe")) { throw "pg_config.exe not found under $pgroot" }
+          & "$pgroot\bin\pg_config.exe" --version
+          "PGROOT=$pgroot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build set_user with MSVC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = "$env:GITHUB_WORKSPACE\set_user"
+          $control = Get-Content "$src\set_user.control" -Raw
+          if ($control -notmatch "default_version\s*=\s*'([^']+)'") { throw "version not found in set_user.control" }
+          $ver = $Matches[1]
+          Write-Host "set_user version $ver"
+          # Export list for the DLL (same symbols PGXS exports on Unix)
+          $source = Get-Content "$src\src\set_user.c" -Raw
+          $exports = @("Pg_magic_func", "_PG_init", "_PG_fini")
+          foreach ($m in [regex]::Matches($source, 'PG_FUNCTION_INFO_V1\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)')) {
+            $exports += $m.Groups[1].Value
+          }
+          $exports = @($exports | Sort-Object -Unique)
+          $def = "$env:RUNNER_TEMP\set_user.def"
+          (@("LIBRARY set_user", "EXPORTS") + @($exports | ForEach-Object { "    $_" })) |
+            Set-Content $def -Encoding ascii
+          # Locate MSVC via vswhere
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools not found" }
+          $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          $cstd = if (${{matrix.pgver}} -ge 19) { "/std:c11 " } else { "" }
+          $cmd = "$env:RUNNER_TEMP\build.cmd"
+          @"
+          @echo off
+          call "$vcvars" >nul
+          cl /nologo /O2 /MD $cstd/DWIN32 /DWIN32_NO_STATUS /D_CRT_SECURE_NO_WARNINGS /DEXTVERSION=\"$ver\" /I"$env:PGROOT\include\server\port\win32_msvc" /I"$env:PGROOT\include\server\port\win32" /I"$env:PGROOT\include\server" /I"$env:PGROOT\include" /I"$src\src" /c "$src\src\set_user.c" /Fo"$env:RUNNER_TEMP\set_user.obj"
+          if errorlevel 1 exit /b %errorlevel%
+          link /nologo /DLL /MACHINE:X64 /OUT:"$env:PGROOT\lib\set_user.dll" /DEF:"$def" "$env:RUNNER_TEMP\set_user.obj" "$env:PGROOT\lib\postgres.lib" "$env:PGROOT\lib\libintl.lib"
+          if errorlevel 1 exit /b %errorlevel%
+          "@ | Set-Content $cmd -Encoding ascii
+          & cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "MSVC build failed with exit code $LASTEXITCODE" }
+          Copy-Item "$src\set_user.control" "$env:PGROOT\share\extension\"
+          Copy-Item "$src\extension\set_user.sql" "$env:PGROOT\share\extension\set_user--$ver.sql"
+          Get-ChildItem "$src\updates\*--*.sql" | ForEach-Object {
+            Copy-Item $_.FullName "$env:PGROOT\share\extension\"
+          }
+
+      - name: Run regression test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "$env:PGROOT\bin"
+          $data = "$env:RUNNER_TEMP\data"
+          & "$bin\initdb.exe" -D $data -U postgres -A trust --encoding=UTF8 --no-locale
+          if ($LASTEXITCODE -ne 0) { throw "initdb failed" }
+          & "$bin\pg_ctl.exe" -D $data -l "$env:RUNNER_TEMP\server.log" -o "-p 54329 -c listen_addresses=* -c shared_preload_libraries=set_user" -w start
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content "$env:RUNNER_TEMP\server.log" -Tail 100
+            throw "postgres failed to start"
+          }
+          try {
+            $env:PGHOST = "127.0.0.1"
+            $env:PGPORT = "54329"
+            $env:PGUSER = "postgres"
+            $regress = @("$bin\pg_regress.exe", "$env:PGROOT\lib\pgxs\src\test\regress\pg_regress.exe") |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $regress) { throw "pg_regress.exe not found in EDB binaries" }
+            $env:PATH = "$bin;$env:PATH"
+            Write-Host "pg_regress: $regress"
+            & $regress --bindir="$bin" --inputdir="$env:GITHUB_WORKSPACE\set_user" --outputdir="$env:RUNNER_TEMP\regress" --dbname=regression set_user 2>&1 | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) {
+              Get-ChildItem "$env:RUNNER_TEMP\regress" -Recurse -File -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                  Write-Host "----- $($_.FullName) -----"
+                  Get-Content $_.FullName -ErrorAction SilentlyContinue
+                }
+              throw "regression test failed"
+            }
+          } finally {
+            & "$bin\pg_ctl.exe" -D $data -m fast stop
+          }
